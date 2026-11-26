@@ -16,21 +16,35 @@
   var state = { q: '', category: 'all', watchlistOnly: false, tab: 'pre-token', sort: 'implied', dir: -1, selected: null, sandbox: { growthWeight: M.growth_weight, ratioScale: 1, maturityRange: M.maturity_range } };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+  // Large amounts shorten: billions with two decimals, millions with one, thousands whole.
+  var USD_STEPS = [
+    { at: 1e9, digits: 2, suffix: 'B' },
+    { at: 1e6, digits: 1, suffix: 'M' },
+    { at: 1e3, digits: 0, suffix: 'K' },
+  ];
   function fmtUsd(n) {
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
-    if (Math.abs(n) >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
-    if (Math.abs(n) >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
-    if (Math.abs(n) >= 1e3) return '$' + Math.round(n / 1e3) + 'K';
+    var size = Math.abs(n);
+    for (var i = 0; i < USD_STEPS.length; i++) {
+      var step = USD_STEPS[i];
+      if (size >= step.at) {
+        var scaled = n / step.at;
+        var shown = step.digits === 0 ? String(Math.round(scaled)) : scaled.toFixed(step.digits);
+        return '$' + shown + step.suffix;
+      }
+    }
     return usd.format(n);
   }
   function fmtPct(n) {
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
-    return (n > 0 ? '+' : '') + n.toFixed(2) + '%';
+    var sign = n > 0 ? '+' : '';
+    return sign + n.toFixed(2) + '%';
   }
   function fmtAge(days) {
     if (days === null || days === undefined) return 'unknown';
     if (days >= 365) return (days / 365).toFixed(1) + 'y';
-    return Math.max(0, Math.round(days)) + 'd';
+    var whole = Math.max(0, Math.round(days));
+    return whole + 'd';
   }
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
 
@@ -55,20 +69,26 @@
   function el(tag, attrs) {
     var node = document.createElement(tag);
     if (attrs) {
-      Object.keys(attrs).forEach(function (k) {
-        if (k === 'class') node.className = attrs[k];
-        else if (k === 'text') node.textContent = attrs[k];
-        else if (k === 'html') node.innerHTML = attrs[k];
-        else if (k.slice(0, 2) === 'on') node.addEventListener(k.slice(2), attrs[k]);
-        else if (attrs[k] !== null && attrs[k] !== undefined) node.setAttribute(k, attrs[k]);
+      Object.keys(attrs).forEach(function (key) {
+        var value = attrs[key];
+        switch (key) {
+          case 'class': node.className = value; break;
+          case 'text': node.textContent = value; break;
+          case 'html': node.innerHTML = value; break;
+          default:
+            if (key.slice(0, 2) === 'on') node.addEventListener(key.slice(2), value);
+            else if (value !== null && value !== undefined) node.setAttribute(key, value);
+        }
       });
     }
     for (var i = 2; i < arguments.length; i++) {
       var child = arguments[i];
       if (child === null || child === undefined) continue;
-      if (Array.isArray(child)) child.forEach(function (c) { if (c) node.appendChild(c); });
-      else if (typeof child === 'string') node.appendChild(document.createTextNode(child));
-      else node.appendChild(child);
+      if (Array.isArray(child)) {
+        child.forEach(function (c) { if (c) node.appendChild(c); });
+        continue;
+      }
+      node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
     }
     return node;
   }
@@ -77,9 +97,12 @@
     var hash = window.location.hash.replace(/^#/, '');
     if (!hash) return;
     var params = new URLSearchParams(hash);
-    if (params.get('q')) state.q = params.get('q');
-    if (params.get('p')) state.selected = params.get('p');
-    if (params.get('category')) state.category = params.get('category');
+    var query = params.get('q');
+    if (query) state.q = query;
+    var picked = params.get('p');
+    if (picked) state.selected = picked;
+    var category = params.get('category');
+    if (category) state.category = category;
     if (params.get('w') === '1') state.watchlistOnly = true;
     if (params.get('tab') === 'live') state.tab = 'live';
   }
@@ -90,53 +113,140 @@
     if (state.watchlistOnly) params.set('w', '1');
     if (state.tab === 'live') params.set('tab', 'live');
     if (state.selected) params.set('p', state.selected);
-    var next = params.toString();
-    if (next) window.history.replaceState(null, '', '#' + next);
-    else window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    var query = params.toString();
+    var target = query ? '#' + query : window.location.pathname + window.location.search;
+    window.history.replaceState(null, '', target);
   }
 
   function rows() {
-    var q = state.q.trim().toLowerCase();
-    return DATA.rows.filter(function (r) {
-      if (state.watchlistOnly && !watchSet[r.slug]) return false;
-      if (state.category !== 'all' && r.category !== state.category) return false;
-      if (!q) return true;
-      var hay = [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase();
-      return hay.indexOf(q) >= 0;
+    var query = state.q.trim().toLowerCase();
+    return DATA.rows.filter(function (row) {
+      if (state.watchlistOnly && !watchSet[row.slug]) return false;
+      if (state.category !== 'all' && row.category !== state.category) return false;
+      if (!query) return true;
+      var haystack = [row.name, row.slug, row.category, (row.chains || []).join(' ')].join(' ').toLowerCase();
+      return haystack.indexOf(query) >= 0;
     });
   }
+  // Sort keys: what each column header sorts by. Missing growth sorts last when falling,
+  // missing age sorts last when rising; the tie-break is always the slug.
+  var SORT_KEYS = {
+    name: function (row) { return row.name.toLowerCase(); },
+    tvl: function (row) { return row.tvl_usd; },
+    growth: function (row) { return row.change_7d === null ? -Infinity : row.change_7d; },
+    age: function (row) { return row.age_days === null ? Infinity : row.age_days; },
+    ratio: function (row) { return row.category_ratio; },
+    implied: function (row) { return shownImplied(row); },
+  };
   function sortedRows(list) {
-    var key = state.sort;
+    var keyFn = SORT_KEYS[state.sort] || SORT_KEYS.implied;
     return list.slice().sort(function (a, b) {
-      var av, bv;
-      if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
-      else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
-      else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
-      else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
-      else if (key === 'ratio') { av = a.category_ratio; bv = b.category_ratio; }
-      else { av = shownImplied(a); bv = shownImplied(b); }
+      var av = keyFn(a);
+      var bv = keyFn(b);
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
       return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
     });
   }
 
+  // The five strongest seven-day rises on the board, for the movers panel. A row with no
+  // seven-day figure cannot be a mover; ties break by rank so the panel is stable.
+  function topGainers() {
+    var scored = DATA.rows.filter(function (row) { return row.change_7d !== null && row.change_7d !== undefined; });
+    scored.sort(function (a, b) {
+      if (b.change_7d !== a.change_7d) return b.change_7d - a.change_7d;
+      return a.rank - b.rank;
+    });
+    return scored.slice(0, 5);
+  }
+
+  function moversPanel() {
+    var movers = topGainers();
+    var cards = movers.map(function (row) {
+      return el('button', { type: 'button', class: 'mover', onclick: function () { openDetail(row.slug); } },
+        el('span', { class: 'mover-rank', text: '#' + row.rank }),
+        el('span', { class: 'mover-name', text: row.name }),
+        el('span', { class: 'mover-gain pos', text: fmtPct(row.change_7d) }),
+        el('span', { class: 'mover-value', text: fmtUsd(row.implied_value_usd) })
+      );
+    });
+    return el('section', { class: 'panel movers', 'aria-label': 'Strongest seven-day rises' },
+      el('div', { class: 'movers-head' },
+        el('h2', { text: 'Strongest seven-day rises' }),
+        el('span', { class: 'sub', text: 'The five pre-token rows whose TVL rose fastest in seven days. Select one for its model and farm plan.' })
+      ),
+      el('div', { class: 'movers-list' }, cards)
+    );
+  }
+
+  // One CSV cell: quote it when it carries a comma, a quote or a line break, doubling quotes.
+  function csvCell(value) {
+    var text = value === null || value === undefined ? '' : String(value);
+    if (/[",\n]/.test(text)) return '"' + text.replace(/"/g, '""') + '"';
+    return text;
+  }
+
+  // The rows on screen right now, as CSV: rank, slug, name, category, chains, TVL, 7d, age,
+  // implied value and category ratio. The export always carries the submitted board's numbers,
+  // never the sandbox's re-priced ones.
+  function boardCsv(list) {
+    var lines = ['rank,slug,name,category,chains,tvl_usd,change_7d,age_days,implied_value_usd,category_ratio'];
+    list.forEach(function (row) {
+      lines.push([
+        row.rank,
+        csvCell(row.slug),
+        csvCell(row.name),
+        csvCell(row.category || 'Other'),
+        csvCell((row.chains || []).join(' ')),
+        row.tvl_usd,
+        row.change_7d === null ? '' : row.change_7d,
+        row.age_days === null ? '' : row.age_days,
+        row.implied_value_usd,
+        row.category_ratio,
+      ].join(','));
+    });
+    return lines.join('\n') + '\n';
+  }
+
+  function downloadCsv() {
+    var text = boardCsv(sortedRows(rows()));
+    var blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement('a');
+    link.href = url;
+    link.download = 'token-radar-board.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+
   function header() {
+    var meta = [
+      el('span', { text: 'Snapshot ' + DATA.as_of }),
+      el('span', { text: 'DefiLlama protocol index' }),
+      el('span', { text: DATA.model_version + ' model' }),
+    ];
     return el('header', { class: 'top' },
       el('div', { class: 'brand' },
         el('span', { class: 'mark' }),
         el('span', { class: 'brand-name', text: 'Token Radar' }),
         el('span', { class: 'brand-tag', text: 'priced off live peers' })
       ),
-      el('div', { class: 'top-meta' },
-        el('span', { text: 'Snapshot ' + DATA.as_of }),
-        el('span', { text: 'DefiLlama protocol index' }),
-        el('span', { text: DATA.model_version + ' model' })
-      )
+      el('div', { class: 'top-meta' }, meta)
     );
   }
 
   function lede() {
+    var facts = [
+      ['Watchlist covered', DATA.watchlist_size + ' / ' + DATA.watchlist_size],
+      ['Pre-token rows scored', String(DATA.board_size)],
+      ['Early rows off the watchlist', String(DATA.early_size)],
+      ['Live-token protocols set aside', String(DATA.live_size)],
+      ['Global market cap / TVL', String(DATA.global_ratio)],
+    ].map(function (fact) {
+      return el('div', { class: 'fact' }, el('span', { text: fact[0] }), el('b', { text: fact[1] }));
+    });
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
@@ -148,34 +258,30 @@
           ' pre-token protocols the watchlist leaves out, priced off what the market already pays for a dollar of TVL in their category. Implied value is a model, not a promise.'
         )
       ),
-      el('div', { class: 'facts' },
-        el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
-        el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Early rows off the watchlist' }), el('b', { text: String(DATA.early_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Live-token protocols set aside' }), el('b', { text: String(DATA.live_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Global market cap / TVL' }), el('b', { text: String(DATA.global_ratio) }))
-      )
+      el('div', { class: 'facts' }, facts)
     );
   }
 
   function controls() {
-    var categories = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Other'; }))).sort();
-    var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
-    search.addEventListener('input', function () { state.q = search.value; writeHash(); render(); });
-    var select = el('select', { id: 'category', 'aria-label': 'Filter by category' },
+    var categoryNames = Array.from(new Set(DATA.rows.map(function (row) { return row.category || 'Other'; }))).sort();
+    var queryInput = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
+    queryInput.addEventListener('input', function () { state.q = queryInput.value; writeHash(); render(); });
+    var categorySelect = el('select', { id: 'category', 'aria-label': 'Filter by category' },
       el('option', { value: 'all', text: 'All categories' }),
-      categories.map(function (c) { return el('option', { value: c, text: c, selected: c === state.category ? 'selected' : null }); })
+      categoryNames.map(function (name) { return el('option', { value: name, text: name, selected: name === state.category ? 'selected' : null }); })
     );
-    select.addEventListener('change', function () { state.category = select.value; writeHash(); render(); });
-    var wl = el('input', { type: 'checkbox', id: 'watchlist-only', checked: state.watchlistOnly ? 'checked' : null });
-    wl.addEventListener('change', function () { state.watchlistOnly = wl.checked; writeHash(); render(); });
-    var pre = el('button', { type: 'button', 'aria-pressed': state.tab === 'pre-token' ? 'true' : 'false', text: 'Pre-token', onclick: function () { state.tab = 'pre-token'; render(); } });
-    var live = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { state.tab = 'live'; render(); } });
+    categorySelect.addEventListener('change', function () { state.category = categorySelect.value; writeHash(); render(); });
+    var watchToggle = el('input', { type: 'checkbox', id: 'watchlist-only', checked: state.watchlistOnly ? 'checked' : null });
+    watchToggle.addEventListener('change', function () { state.watchlistOnly = watchToggle.checked; writeHash(); render(); });
+    var preTab = el('button', { type: 'button', 'aria-pressed': state.tab === 'pre-token' ? 'true' : 'false', text: 'Pre-token', onclick: function () { state.tab = 'pre-token'; render(); } });
+    var liveTab = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { state.tab = 'live'; render(); } });
+    var exportButton = el('button', { class: 'button', type: 'button', text: 'Export CSV', onclick: function () { downloadCsv(); } });
     return el('div', { class: 'controls' },
-      el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
-      el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), select),
-      el('label', { class: 'check', for: 'watchlist-only' }, wl, 'Watchlist only'),
-      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, pre, live)),
+      el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), queryInput),
+      el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), categorySelect),
+      el('label', { class: 'check', for: 'watchlist-only' }, watchToggle, 'Watchlist only'),
+      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, preTab, liveTab)),
+      exportButton,
       el('span', { class: 'count', text: state.tab === 'pre-token' ? rows().length + ' rows shown' : DATA.live.length + ' live-token protocols' })
     );
   }
@@ -203,6 +309,38 @@
     return boardTableInner(list);
   }
 
+  // "Category on first two chains", the one-line place every table and the drawer share.
+  function chainLabel(row) {
+    var chains = row.chains && row.chains.length ? row.chains.slice(0, 2).join(', ') : 'an unnamed chain';
+    return (row.category || 'Other') + ' on ' + chains;
+  }
+
+  function boardRowEl(row, max) {
+    var growthText = row.change_7d === null ? 'n/a' : fmtPct(row.change_7d);
+    var growthClass = row.change_7d === null ? '' : row.change_7d >= 0 ? 'pos' : 'neg';
+    var barWidth = Math.max(3, Math.round((shownImplied(row) / max) * 100));
+    return el('tr', {
+      'data-selected': state.selected === row.slug ? 'true' : 'false',
+      tabindex: '0',
+      onclick: function () { openDetail(row.slug); },
+      onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(row.slug); } }
+    },
+      el('td', { class: 'num', text: String(row.rank) }),
+      el('td', null, el('div', { class: 'name' },
+        el('b', { text: row.name }),
+        el('span', { class: 'sub', text: chainLabel(row) })
+      )),
+      el('td', { class: 'num', text: fmtUsd(row.tvl_usd) }),
+      el('td', { class: 'num ' + growthClass, text: growthText }),
+      el('td', { class: 'num', text: fmtAge(row.age_days) }),
+      el('td', null, el('div', { class: 'implied' },
+        el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + barWidth + '%' })),
+        el('span', { class: 'num', text: fmtUsd(shownImplied(row)) })
+      )),
+      el('td', null, el('span', { class: 'status', text: 'no token' }))
+    );
+  }
+
   function boardTableInner(list) {
     if (list.length === 0) {
       return el('div', { class: 'panel' }, el('div', { class: 'empty' },
@@ -212,33 +350,9 @@
       ));
     }
     var max = 1;
-    list.forEach(function (r) { max = Math.max(max, shownImplied(r)); });
+    list.forEach(function (row) { max = Math.max(max, shownImplied(row)); });
     var tbody = el('tbody');
-    list.forEach(function (r) {
-      var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
-      var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
-      var tr = el('tr', {
-        'data-selected': state.selected === r.slug ? 'true' : 'false',
-        tabindex: '0',
-        onclick: function () { openDetail(r.slug); },
-        onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
-      },
-        el('td', { class: 'num', text: String(r.rank) }),
-        el('td', null, el('div', { class: 'name' },
-          el('b', { text: r.name }),
-          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
-        )),
-        el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
-        el('td', { class: 'num ' + growthClass, text: growth }),
-        el('td', { class: 'num', text: fmtAge(r.age_days) }),
-        el('td', null, el('div', { class: 'implied' },
-          el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((shownImplied(r) / max) * 100)) + '%' })),
-          el('span', { class: 'num', text: fmtUsd(shownImplied(r)) })
-        )),
-        el('td', null, el('span', { class: 'status', text: 'no token' }))
-      );
-      tbody.appendChild(tr);
-    });
+    list.forEach(function (row) { tbody.appendChild(boardRowEl(row, max)); });
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
@@ -260,13 +374,14 @@
 
   function liveTable() {
     var tbody = el('tbody');
-    DATA.live.forEach(function (r) {
+    DATA.live.forEach(function (row) {
+      var trend = row.change_7d !== null && row.change_7d >= 0 ? 'pos' : 'neg';
       tbody.appendChild(el('tr', null,
         el('td', { class: 'num', text: 'live' }),
-        el('td', null, el('div', { class: 'name' }, el('b', { text: r.name }), el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') }))),
-        el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
-        el('td', { class: 'num ' + (r.change_7d !== null && r.change_7d >= 0 ? 'pos' : 'neg'), text: fmtPct(r.change_7d) }),
-        el('td', { class: 'num', text: fmtUsd(r.mcap_usd) }),
+        el('td', null, el('div', { class: 'name' }, el('b', { text: row.name }), el('span', { class: 'sub', text: chainLabel(row) }))),
+        el('td', { class: 'num', text: fmtUsd(row.tvl_usd) }),
+        el('td', { class: 'num ' + trend, text: fmtPct(row.change_7d) }),
+        el('td', { class: 'num', text: fmtUsd(row.mcap_usd) }),
         el('td', null, el('span', { class: 'status live', text: 'already trades' }))
       ));
     });
@@ -293,10 +408,10 @@
       );
     });
     function slider(id, label, min, max, step, get, set) {
-      var input = el('input', { type: 'range', id: id, min: String(min), max: String(max), step: String(step), value: String(get()) });
-      var out = el('output', { for: id, text: String(get()) });
-      input.addEventListener('input', function () { set(Number(input.value)); out.textContent = input.value; render(); });
-      return el('div', { class: 'slider' }, el('label', { for: id, text: label }), input, out);
+      var range = el('input', { type: 'range', id: id, min: String(min), max: String(max), step: String(step), value: String(get()) });
+      var readout = el('output', { for: id, text: String(get()) });
+      range.addEventListener('input', function () { set(Number(range.value)); readout.textContent = range.value; render(); });
+      return el('div', { class: 'slider' }, el('label', { for: id, text: label }), range, readout);
     }
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
@@ -330,19 +445,25 @@
   var dialog = el('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
   dialog.addEventListener('close', function () { state.selected = null; writeHash(); });
 
+  // "Category on every chain", for the detail drawer, which has room for the full list.
+  function allChainsLabel(row) {
+    var chains = row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain';
+    return (row.category || 'Other') + ' on ' + chains;
+  }
+
   function openDetail(slug) {
     var row = DATA.rows.filter(function (r) { return r.slug === slug; })[0];
     if (!row) return;
     state.selected = slug;
     writeHash();
     dialog.textContent = '';
-    var recomputed = impliedOf(row, state.sandbox);
-    var matches = recomputed === row.implied_value_usd && !sandboxChanged();
+    var repriced = impliedOf(row, state.sandbox);
+    var agrees = repriced === row.implied_value_usd && !sandboxChanged();
     dialog.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
         el('span', { class: 'brand-tag', text: 'Rank ' + row.rank + ' of ' + DATA.board_size + (watchSet[row.slug] ? ' · watchlist' : ' · early radar') }),
         el('h2', { id: 'detail-title', text: row.name }),
-        el('p', { class: 'sub', text: (row.category || 'Other') + ' on ' + (row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain') })
+        el('p', { class: 'sub', text: allChainsLabel(row) })
       ),
       el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { dialog.close(); } })
     ));
@@ -358,7 +479,7 @@
         el('div', null, el('span', { text: 'Chain multiplier' }), el('b', { class: 'num', text: String(row.chain_multiplier) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the page recomputes this row as ' + fmtUsd(recomputed) + (matches ? ', the same number board.json carries.' : sandboxChanged() ? ' under the sandbox sliders, which differs from the submitted board.' : ', which differs from the board: the data would be stale.') + ' The protocol records no token; that is the snapshot\u2019s record, not a promise it has none. This is an estimate, not a price.' })
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the page recomputes this row as ' + fmtUsd(repriced) + (agrees ? ', the same number board.json carries.' : sandboxChanged() ? ' under the sandbox sliders, which differs from the submitted board.' : ', which differs from the board: the data would be stale.') + ' The protocol records no token; that is the snapshot\u2019s record, not a promise it has none. This is an estimate, not a price.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
@@ -386,14 +507,15 @@
 
   function render() {
     app.textContent = '';
-    var shell = el('div', { class: 'shell' });
-    shell.appendChild(header());
-    shell.appendChild(lede());
-    shell.appendChild(controls());
-    shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
-    if (state.tab === 'pre-token') shell.appendChild(modelPanel());
-    shell.appendChild(footer());
-    app.appendChild(shell);
+    var page = el('div', { class: 'shell' });
+    page.appendChild(header());
+    page.appendChild(lede());
+    page.appendChild(controls());
+    if (state.tab === 'pre-token') page.appendChild(moversPanel());
+    page.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
+    if (state.tab === 'pre-token') page.appendChild(modelPanel());
+    page.appendChild(footer());
+    app.appendChild(page);
     app.setAttribute('aria-busy', 'false');
     if (!dialog.isConnected) app.appendChild(dialog);
     if (state.selected) openDetail(state.selected);
