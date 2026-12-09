@@ -152,7 +152,11 @@
   // The five strongest seven-day rises on the board, for the movers panel. A row with no
   // seven-day figure cannot be a mover; ties break by rank so the panel is stable.
   function topGainers() {
-    var scored = DATA.rows.filter(function (row) { return row.change_7d !== null && row.change_7d !== undefined; });
+    // Credible movers only: watchlist-scale TVL, so a tiny pool's +4,000% print
+    // (a near-zero base, not momentum) never headlines the radar.
+    var scored = DATA.rows.filter(function (row) {
+      return row.change_7d !== null && row.change_7d !== undefined && row.tvl_usd >= DATA.floor_usd;
+    });
     scored.sort(function (a, b) {
       if (b.change_7d !== a.change_7d) return b.change_7d - a.change_7d;
       return a.rank - b.rank;
@@ -173,7 +177,7 @@
     return el('section', { class: 'panel movers', 'aria-label': 'Strongest seven-day rises' },
       el('div', { class: 'movers-head' },
         el('h2', { text: 'Strongest seven-day rises' }),
-        el('span', { class: 'sub', text: 'The five pre-token rows whose TVL rose fastest in seven days. Select one for its model and farm plan.' })
+        el('span', { class: 'sub', text: 'Watchlist-scale rows (TVL at or above the $50M floor) whose TVL rose fastest in seven days. Select one for its model and farm plan.' })
       ),
       el('div', { class: 'movers-list' }, cards)
     );
@@ -249,7 +253,7 @@
     });
     return el('section', { class: 'lede' },
       el('div', null,
-        el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
+        el('h1', { text: DATA.board_size + ' pre-token protocols ranked by implied value — all ' + DATA.watchlist_size + ' watchlist covered' }),
         el('p', null,
           'The watchlist is the floor: every protocol with at least ',
           el('b', { text: '$' + Math.round(DATA.floor_usd / 1e6) + 'M' }),
@@ -290,7 +294,7 @@
     return el('th', { scope: 'col' },
       el('button', { type: 'button', onclick: function () { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = -1; } render(); } },
         label,
-        state.sort === key ? el('span', { 'aria-hidden': 'true', text: state.dir < 0 ? ' v' : ' ^' }) : null
+        state.sort === key ? el('span', { 'aria-hidden': 'true', text: state.dir < 0 ? ' \u25bc' : ' \u25b2' }) : null
       )
     );
   }
@@ -337,7 +341,8 @@
         el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + barWidth + '%' })),
         el('span', { class: 'num', text: fmtUsd(shownImplied(row)) })
       )),
-      el('td', null, el('span', { class: 'status', text: 'no token' }))
+      el('td', { class: 'num', text: row.category_ratio.toFixed(3) }),
+      el('td', { class: 'num sub', text: row.ratio_peers + (row.ratio_peers === 1 ? ' peer' : ' peers') })
     );
   }
 
@@ -364,7 +369,8 @@
             sortHeader('growth', '7d'),
             sortHeader('age', 'Age'),
             sortHeader('implied', 'Implied value'),
-            el('th', { scope: 'col', text: 'Token' })
+            sortHeader('ratio', 'Category ratio'),
+            el('th', { scope: 'col', text: 'Peers priced from' })
           )),
           tbody
         )
@@ -472,7 +478,8 @@
       el('div', { class: 'equation' },
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
         el('div', null, el('span', { text: 'Category ratio (' + row.ratio_peers + ' live peers)' }), el('b', { class: 'num', text: String(row.category_ratio) })),
-        el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) })),
+        el('div', null, el('span', { text: 'Base = TVL x ratio' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd * row.category_ratio) })),
+        el('div', null, el('span', { text: 'Seven-day growth (clamped ' + M.growth_floor + '% to +' + M.growth_cap + '%)' }), el('b', { class: 'num', text: fmtPct(row.change_7d) })),
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(row.growth_multiplier) })),
         el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
@@ -481,8 +488,11 @@
       ),
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the page recomputes this row as ' + fmtUsd(repriced) + (agrees ? ', the same number board.json carries.' : sandboxChanged() ? ' under the sandbox sliders, which differs from the submitted board.' : ', which differs from the board: the data would be stale.') + ' The protocol records no token; that is the snapshot\u2019s record, not a promise it has none. This is an estimate, not a price.' })
     ));
+    var capitalMatch = row.farm_steps.join(' ').match(/\$(\d+) of capital/);
+    var holdMatch = row.farm_steps.join(' ').match(/at least (\d+) days/);
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
+      el('p', { class: 'sub farm-summary', text: row.farm_steps.length + ' steps' + (capitalMatch ? ' \u00b7 $' + capitalMatch[1] + ' position' : '') + (holdMatch ? ' \u00b7 hold at least ' + holdMatch[1] + ' days' : '') + ' \u00b7 one qualifying action a week \u00b7 every step states its cost and time' }),
       el('ol', { class: 'steps' }, row.farm_steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
@@ -511,7 +521,7 @@
     page.appendChild(header());
     page.appendChild(lede());
     page.appendChild(controls());
-    if (state.tab === 'pre-token') page.appendChild(moversPanel());
+    if (state.tab === 'pre-token' && !state.q && state.category === 'all' && !state.watchlistOnly) page.appendChild(moversPanel());
     page.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') page.appendChild(modelPanel());
     page.appendChild(footer());
